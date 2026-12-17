@@ -31,9 +31,22 @@ DB_PATH = _resolve_db_path()
 MASA_PINJAM = 7                 # hari
 MAKS_PINJAM = 2                 # buku dalam satu waktu
 DENDA_PER_HARI = 1_000          # rupiah / buku / hari
-DENDA_RUSAK_RINGAN = 10_000
-DENDA_RUSAK_BERAT = 50_000
-DENDA_HILANG = 100_000
+HARGA_PENGGANTI_DEFAULT = 100_000
+HARGA_PENGGANTI_CONTOH = {
+    "B001": ("Algoritma dan Pemrograman", 125_000),
+    "B002": ("Basis Data", 115_000),
+    "B003": ("Pemrograman Python untuk Pemula", 95_000),
+    "B004": ("Jaringan Komputer", 195_000),
+    "B005": ("Matematika Diskrit", 210_000),
+    "B006": ("Sistem Operasi", 220_000),
+    "B007": ("Dasar-Dasar Akuntansi", 75_000),
+    "B008": ("Perancangan Teknik Mesin", 275_000),
+    "B009": ("Metodologi Penelitian", 85_000),
+    "B010": ("Bahasa Indonesia Akademik", 70_000),
+}
+DENDA_RUSAK_RINGAN_PERSEN = 10
+DENDA_RUSAK_BERAT_PERSEN = 50
+DENDA_HILANG_PERSEN = 100
 
 KONDISI_BUKU = ["Baik", "Rusak Ringan", "Rusak Berat", "Hilang"]
 BOBOT_KONDISI = {"Baik": 0, "Rusak Ringan": 1, "Rusak Berat": 2, "Hilang": 3}
@@ -64,6 +77,7 @@ CREATE TABLE IF NOT EXISTS buku (
     penerbit       TEXT,
     tahun_terbit   INTEGER,
     jenis_buku     TEXT,
+    harga_pengganti INTEGER NOT NULL DEFAULT 100000,
     stok_total     INTEGER NOT NULL DEFAULT 1,
     stok_tersedia  INTEGER NOT NULL DEFAULT 1
 );
@@ -82,6 +96,7 @@ CREATE TABLE IF NOT EXISTS peminjaman (
     id_peminjaman             INTEGER PRIMARY KEY AUTOINCREMENT,
     id_anggota                TEXT NOT NULL,
     id_buku                   TEXT NOT NULL,
+    harga_pengganti           INTEGER NOT NULL DEFAULT 100000,
     tanggal_pinjam            TEXT NOT NULL,
     tanggal_wajib_kembali     TEXT NOT NULL,
     tanggal_realisasi_kembali TEXT,
@@ -90,6 +105,7 @@ CREATE TABLE IF NOT EXISTS peminjaman (
     denda_keterlambatan       INTEGER NOT NULL DEFAULT 0,
     denda_kerusakan           INTEGER NOT NULL DEFAULT 0,
     denda_akumulasi           INTEGER NOT NULL DEFAULT 0,
+    pengganti_diterima         INTEGER NOT NULL DEFAULT 0,
     status                    TEXT NOT NULL DEFAULT 'Dipinjam',
     izin_khusus               INTEGER NOT NULL DEFAULT 0,
     catatan                   TEXT,
@@ -116,8 +132,60 @@ def get_conn() -> sqlite3.Connection:
 def init_db() -> None:
     with closing(get_conn()) as conn, conn:
         conn.executescript(SCHEMA)
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(buku)")}
+        if "harga_pengganti" not in columns:
+            conn.execute(
+                "ALTER TABLE buku ADD COLUMN harga_pengganti INTEGER NOT NULL DEFAULT 100000"
+            )
+        loan_columns = {row["name"] for row in conn.execute("PRAGMA table_info(peminjaman)")}
+        if "pengganti_diterima" not in loan_columns:
+            conn.execute(
+                "ALTER TABLE peminjaman ADD COLUMN pengganti_diterima INTEGER NOT NULL DEFAULT 0"
+            )
+        if "harga_pengganti" not in loan_columns:
+            conn.execute(
+                "ALTER TABLE peminjaman ADD COLUMN harga_pengganti INTEGER NOT NULL DEFAULT 100000"
+            )
+            conn.execute(
+                """UPDATE peminjaman SET harga_pengganti = COALESCE(
+                       (SELECT harga_pengganti FROM buku WHERE buku.id_buku = peminjaman.id_buku),
+                       100000)"""
+            )
+        for id_buku, (judul, harga) in HARGA_PENGGANTI_CONTOH.items():
+            updated = conn.execute(
+                """UPDATE buku SET harga_pengganti = ?
+                   WHERE id_buku = ? AND judul_buku = ? AND harga_pengganti = ?""",
+                (harga, id_buku, judul, HARGA_PENGGANTI_DEFAULT),
+            )
+            if updated.rowcount:
+                samples = conn.execute(
+                    """SELECT id_peminjaman, kondisi_kembali, denda_keterlambatan
+                       FROM peminjaman
+                       WHERE id_buku = ? AND catatan LIKE 'Data contoh sistem%'
+                         AND harga_pengganti = ?""",
+                    (id_buku, HARGA_PENGGANTI_DEFAULT),
+                ).fetchall()
+                for sample in samples:
+                    denda_rusak = hitung_denda_kondisi(harga, sample["kondisi_kembali"] or "Baik")
+                    conn.execute(
+                        """UPDATE peminjaman
+                           SET harga_pengganti = ?, denda_kerusakan = ?,
+                               denda_akumulasi = denda_keterlambatan + ?
+                           WHERE id_peminjaman = ?""",
+                        (harga, denda_rusak, denda_rusak, sample["id_peminjaman"]),
+                    )
     _seed_if_empty()
     sync_statuses()
+
+
+def hitung_denda_kondisi(harga_pengganti: int, kondisi: str) -> int:
+    persentase = {
+        "Baik": 0,
+        "Rusak Ringan": DENDA_RUSAK_RINGAN_PERSEN,
+        "Rusak Berat": DENDA_RUSAK_BERAT_PERSEN,
+        "Hilang": DENDA_HILANG_PERSEN,
+    }.get(kondisi, 0)
+    return max(0, (int(harga_pengganti) * persentase + 50) // 100)
 
 
 def _seed_if_empty() -> None:
@@ -127,22 +195,23 @@ def _seed_if_empty() -> None:
             return
 
         buku = [
-            ("B001", "Algoritma dan Pemrograman", "Rinaldi Munir", "Informatika", 2019, "Buku Teks", 4),
-            ("B002", "Basis Data", "Fathansyah", "Informatika", 2018, "Buku Teks", 5),
-            ("B003", "Pemrograman Python untuk Pemula", "Budi Raharjo", "Andi Publisher", 2021, "Modul Praktikum", 3),
-            ("B004", "Jaringan Komputer", "Andrew S. Tanenbaum", "Pearson", 2014, "Buku Teks", 3),
-            ("B005", "Matematika Diskrit", "Kenneth H. Rosen", "McGraw-Hill", 2018, "Buku Teks", 4),
-            ("B006", "Sistem Operasi", "Abraham Silberschatz", "Wiley", 2017, "Buku Teks", 3),
-            ("B007", "Dasar-Dasar Akuntansi", "Mardiasmo", "Andi Publisher", 2016, "Referensi Umum", 2),
-            ("B008", "Perancangan Teknik Mesin", "Joseph E. Shigley", "Erlangga", 2015, "Buku Teks", 2),
-            ("B009", "Metodologi Penelitian", "Sugiyono", "Alfabeta", 2019, "Referensi Umum", 4),
-            ("B010", "Bahasa Indonesia Akademik", "Gorys Keraf", "Gramedia", 2017, "Referensi Umum", 3),
+            ("B001", "Algoritma dan Pemrograman", "Rinaldi Munir", "Informatika", 2019, "Buku Teks", 4, 125_000),
+            ("B002", "Basis Data", "Fathansyah", "Informatika", 2018, "Buku Teks", 5, 115_000),
+            ("B003", "Pemrograman Python untuk Pemula", "Budi Raharjo", "Andi Publisher", 2021, "Modul Praktikum", 3, 95_000),
+            ("B004", "Jaringan Komputer", "Andrew S. Tanenbaum", "Pearson", 2014, "Buku Teks", 3, 195_000),
+            ("B005", "Matematika Diskrit", "Kenneth H. Rosen", "McGraw-Hill", 2018, "Buku Teks", 4, 210_000),
+            ("B006", "Sistem Operasi", "Abraham Silberschatz", "Wiley", 2017, "Buku Teks", 3, 220_000),
+            ("B007", "Dasar-Dasar Akuntansi", "Mardiasmo", "Andi Publisher", 2016, "Referensi Umum", 2, 75_000),
+            ("B008", "Perancangan Teknik Mesin", "Joseph E. Shigley", "Erlangga", 2015, "Buku Teks", 2, 275_000),
+            ("B009", "Metodologi Penelitian", "Sugiyono", "Alfabeta", 2019, "Referensi Umum", 4, 85_000),
+            ("B010", "Bahasa Indonesia Akademik", "Gorys Keraf", "Gramedia", 2017, "Referensi Umum", 3, 70_000),
         ]
         conn.executemany(
             """INSERT INTO buku
-               (id_buku, judul_buku, pengarang, penerbit, tahun_terbit, jenis_buku, stok_total, stok_tersedia)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            [(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[6]) for b in buku],
+               (id_buku, judul_buku, pengarang, penerbit, tahun_terbit, jenis_buku,
+                stok_total, stok_tersedia, harga_pengganti)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [(b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[6], b[7]) for b in buku],
         )
 
         anggota = [
@@ -167,24 +236,23 @@ def _seed_if_empty() -> None:
             tgl_pinjam = today - timedelta(days=pinjam_selisih)
             tgl_wajib = tgl_pinjam + timedelta(days=MASA_PINJAM)
             tgl_kembali = None if kembali_selisih is None else today - timedelta(days=kembali_selisih)
+            harga_pengganti = conn.execute(
+                "SELECT harga_pengganti FROM buku WHERE id_buku = ?", (id_buku,)
+            ).fetchone()[0]
             denda_late = 0
             if tgl_kembali:
                 denda_late = max(0, (tgl_kembali - tgl_wajib).days) * DENDA_PER_HARI
             denda_rusak = 0
             if kondisi_kembali in ("Rusak Ringan", "Rusak Berat", "Hilang"):
-                denda_rusak = {
-                    "Rusak Ringan": DENDA_RUSAK_RINGAN,
-                    "Rusak Berat": DENDA_RUSAK_BERAT,
-                    "Hilang": DENDA_HILANG,
-                }[kondisi_kembali]
+                denda_rusak = hitung_denda_kondisi(harga_pengganti, kondisi_kembali)
             conn.execute(
                 """INSERT INTO peminjaman
-                   (id_anggota, id_buku, tanggal_pinjam, tanggal_wajib_kembali,
+                   (id_anggota, id_buku, harga_pengganti, tanggal_pinjam, tanggal_wajib_kembali,
                     tanggal_realisasi_kembali, kondisi_pinjam, kondisi_kembali,
                     denda_keterlambatan, denda_kerusakan, denda_akumulasi, status, catatan)
-                   VALUES (?, ?, ?, ?, ?, 'Baik', ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, 'Baik', ?, ?, ?, ?, ?, ?)""",
                 (
-                    id_anggota, id_buku, tgl_pinjam.isoformat(), tgl_wajib.isoformat(),
+                    id_anggota, id_buku, harga_pengganti, tgl_pinjam.isoformat(), tgl_wajib.isoformat(),
                     tgl_kembali.isoformat() if tgl_kembali else None,
                     kondisi_kembali,
                     denda_late, denda_rusak, denda_late + denda_rusak, status,
@@ -261,28 +329,36 @@ def get_buku(id_buku: str) -> dict | None:
     return data[0] if data else None
 
 
-def add_buku(judul: str, pengarang: str, penerbit: str, tahun: int, jenis: str, stok: int) -> str:
+def add_buku(judul: str, pengarang: str, penerbit: str, tahun: int, jenis: str,
+             stok: int, harga_pengganti: int = HARGA_PENGGANTI_DEFAULT) -> str:
     judul = judul.strip()
     if not judul:
         raise ValueError("Judul buku wajib diisi.")
     if stok < 1:
         raise ValueError("Jumlah eksemplar minimal 1.")
+    if harga_pengganti < 1:
+        raise ValueError("Nilai pengganti buku harus lebih dari Rp0.")
     with closing(get_conn()) as conn, conn:
         new_id = _next_id("B", "buku", "id_buku")
         conn.execute(
             """INSERT INTO buku
-               (id_buku, judul_buku, pengarang, penerbit, tahun_terbit, jenis_buku, stok_total, stok_tersedia)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (new_id, judul, pengarang.strip(), penerbit.strip(), tahun, jenis, stok, stok),
+               (id_buku, judul_buku, pengarang, penerbit, tahun_terbit, jenis_buku,
+                harga_pengganti, stok_total, stok_tersedia)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (new_id, judul, pengarang.strip(), penerbit.strip(), tahun, jenis,
+             harga_pengganti, stok, stok),
         )
         return new_id
 
 
 def update_buku(id_buku: str, judul: str, pengarang: str, penerbit: str,
-                tahun: int, jenis: str, stok_total: int) -> None:
+                tahun: int, jenis: str, stok_total: int,
+                harga_pengganti: int = HARGA_PENGGANTI_DEFAULT) -> None:
     judul = judul.strip()
     if not judul:
         raise ValueError("Judul buku wajib diisi.")
+    if harga_pengganti < 1:
+        raise ValueError("Nilai pengganti buku harus lebih dari Rp0.")
     with closing(get_conn()) as conn, conn:
         row = conn.execute("SELECT * FROM buku WHERE id_buku = ?", (id_buku,)).fetchone()
         if row is None:
@@ -295,10 +371,11 @@ def update_buku(id_buku: str, judul: str, pengarang: str, penerbit: str,
         stok_tersedia = stok_total - dipinjam
         conn.execute(
             """UPDATE buku SET judul_buku = ?, pengarang = ?, penerbit = ?,
-               tahun_terbit = ?, jenis_buku = ?, stok_total = ?, stok_tersedia = ?
+                    tahun_terbit = ?, jenis_buku = ?, stok_total = ?, stok_tersedia = ?,
+                    harga_pengganti = ?
                WHERE id_buku = ?""",
             (judul, pengarang.strip(), penerbit.strip(), tahun, jenis,
-             stok_total, stok_tersedia, id_buku),
+                 stok_total, stok_tersedia, harga_pengganti, id_buku),
         )
 
 
@@ -447,11 +524,12 @@ def create_loan(id_anggota: str, id_buku: str, tanggal_pinjam: date,
         tgl_wajib = tanggal_pinjam + timedelta(days=MASA_PINJAM)
         cur = conn.execute(
             """INSERT INTO peminjaman
-               (id_anggota, id_buku, tanggal_pinjam, tanggal_wajib_kembali,
+               (id_anggota, id_buku, harga_pengganti, tanggal_pinjam, tanggal_wajib_kembali,
                 kondisi_pinjam, status, izin_khusus, catatan)
-               VALUES (?, ?, ?, ?, ?, 'Dipinjam', ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, 'Dipinjam', ?, ?)""",
             (
-                id_anggota, id_buku, tanggal_pinjam.isoformat(), tgl_wajib.isoformat(),
+                id_anggota, id_buku, buku["harga_pengganti"], tanggal_pinjam.isoformat(),
+                tgl_wajib.isoformat(),
                 kondisi_pinjam, 1 if izin_khusus else 0, catatan.strip(),
             ),
         )
@@ -517,7 +595,7 @@ def estimasi_denda(row: dict) -> int:
 
 
 def return_loan(id_peminjaman: int, tanggal_kembali: date, kondisi_kembali: str,
-                catatan: str = "") -> dict:
+                catatan: str = "", pengganti_diterima: bool = False) -> dict:
     with closing(get_conn()) as conn, conn:
         loan = conn.execute(
             "SELECT * FROM peminjaman WHERE id_peminjaman = ?", (id_peminjaman,)
@@ -532,6 +610,8 @@ def return_loan(id_peminjaman: int, tanggal_kembali: date, kondisi_kembali: str,
             raise ValueError("Tanggal kembali tidak boleh sebelum tanggal pinjam.")
         if tanggal_kembali > date.today():
             raise ValueError("Tanggal kembali tidak boleh melebihi hari ini.")
+        if pengganti_diterima and kondisi_kembali != "Hilang":
+            raise ValueError("Buku pengganti hanya dapat dicatat untuk buku yang hilang.")
 
         hari_terlambat = max(
             0, (tanggal_kembali - date.fromisoformat(loan["tanggal_wajib_kembali"])).days
@@ -539,35 +619,36 @@ def return_loan(id_peminjaman: int, tanggal_kembali: date, kondisi_kembali: str,
         denda_telat = hari_terlambat * DENDA_PER_HARI
 
         denda_rusak = 0
-        if BOBOT_KONDISI[kondisi_kembali] > BOBOT_KONDISI[loan["kondisi_pinjam"]]:
-            denda_rusak = {
-                "Baik": 0,
-                "Rusak Ringan": DENDA_RUSAK_RINGAN,
-                "Rusak Berat": DENDA_RUSAK_BERAT,
-                "Hilang": DENDA_HILANG,
-            }[kondisi_kembali]
+        if pengganti_diterima:
+            denda_rusak = 0
+        elif BOBOT_KONDISI[kondisi_kembali] > BOBOT_KONDISI[loan["kondisi_pinjam"]]:
+            denda_rusak = hitung_denda_kondisi(loan["harga_pengganti"], kondisi_kembali)
         elif kondisi_kembali == "Hilang":
-            denda_rusak = DENDA_HILANG
+            denda_rusak = hitung_denda_kondisi(loan["harga_pengganti"], kondisi_kembali)
         total = denda_telat + denda_rusak
-        status_baru = "Hilang" if kondisi_kembali == "Hilang" else "Kembali"
+        status_baru = "Hilang" if kondisi_kembali == "Hilang" and not pengganti_diterima else "Kembali"
 
         gabungan_catatan = loan["catatan"] or ""
         if catatan.strip():
             gabungan_catatan = (gabungan_catatan + " | " if gabungan_catatan else "") + catatan.strip()
+        if pengganti_diterima:
+            keterangan = "Edisi setara diterima dan disetujui petugas sebagai pengganti buku hilang"
+            gabungan_catatan = (gabungan_catatan + " | " if gabungan_catatan else "") + keterangan
 
         conn.execute(
             """UPDATE peminjaman
                SET tanggal_realisasi_kembali = ?, kondisi_kembali = ?,
                    denda_keterlambatan = ?, denda_kerusakan = ?, denda_akumulasi = ?,
-                   status = ?, catatan = ?
+                   pengganti_diterima = ?, status = ?, catatan = ?
                WHERE id_peminjaman = ?""",
             (
                 tanggal_kembali.isoformat(), kondisi_kembali, denda_telat, denda_rusak,
-                total, status_baru, gabungan_catatan, id_peminjaman,
+                total, 1 if pengganti_diterima else 0, status_baru, gabungan_catatan,
+                id_peminjaman,
             ),
         )
 
-        if kondisi_kembali == "Hilang":
+        if kondisi_kembali == "Hilang" and not pengganti_diterima:
             # Koleksi hilang: total eksemplar berkurang, stok tersedia tidak bertambah.
             conn.execute(
                 """UPDATE buku SET stok_total = MAX(stok_total - 1, 0),
@@ -588,6 +669,7 @@ def return_loan(id_peminjaman: int, tanggal_kembali: date, kondisi_kembali: str,
             "denda_kerusakan": denda_rusak,
             "total": total,
             "status": status_baru,
+            "pengganti_diterima": pengganti_diterima,
         }
 
 

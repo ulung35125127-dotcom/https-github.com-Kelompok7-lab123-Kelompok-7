@@ -183,12 +183,6 @@ STATUS_LABEL = {
     "Kembali": "🟢 Kembali",
     "Hilang": "⚫ Hilang",
 }
-DENDA_KONDISI = {
-    "Baik": 0,
-    "Rusak Ringan": db.DENDA_RUSAK_RINGAN,
-    "Rusak Berat": db.DENDA_RUSAK_BERAT,
-    "Hilang": db.DENDA_HILANG,
-}
 NAV_ITEMS = [
     "Ringkasan",
     "Koleksi Buku",
@@ -263,6 +257,7 @@ def df_buku(rows: list[dict]) -> pd.DataFrame:
                 "Penerbit": b["penerbit"] or "—",
                 "Tahun": b["tahun_terbit"],
                 "Jenis": b["jenis_buku"] or "—",
+                "Nilai Pengganti": rp(b["harga_pengganti"]),
                 "Stok": f"{tersedia} / {b['stok_total']}",
                 "Status": "🟢 Tersedia" if tersedia > 0 else "🔴 Habis",
             }
@@ -344,7 +339,7 @@ def halaman_ringkasan() -> None:
             <div class="hero-tags">
                 <span>📖 Masa pinjam 7 hari</span>
                 <span>📚 Maksimal 2 buku</span>
-                <span>💰 Denda Rp1.000/hari/buku</span>
+                <span>💰 Terlambat Rp1.000/buku/hari</span>
                 <span>✅ Cek status anggota</span>
             </div>
         </div>
@@ -382,7 +377,12 @@ def halaman_ringkasan() -> None:
             unsafe_allow_html=True,
         )
 
-    st.markdown('<div class="info-strip">💡 Denda dihitung otomatis: Rp1.000 × jumlah buku × jumlah hari keterlambatan. Kondisi buku dicatat sebelum dan sesudah dipinjam.</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="info-strip">💡 Terlambat: Rp1.000 per buku per hari. Kerusakan ringan: '
+        '10% dari nilai pengganti; rusak berat: 50%; hilang: 100%. Nilai pengganti dicatat '
+        'untuk setiap judul buku.</div>',
+        unsafe_allow_html=True,
+    )
 
     st.markdown("---")
 
@@ -461,6 +461,7 @@ def halaman_buku() -> None:
         jenis = f2.selectbox("Jenis buku", ["Semua"] + db.JENIS_BUKU, key="filter_jenis")
         rows = db.list_buku(cari, jenis)
         st.caption(f"{len(rows)} buku ditemukan")
+        st.caption("Nilai buku contoh adalah estimasi per eksemplar; sesuaikan dengan nota atau harga katalog terbaru.")
         tampil_tabel(df_buku(rows))
 
     with tab_kelola:
@@ -482,11 +483,19 @@ def halaman_buku() -> None:
                     )
                     jenis_baru = c4.selectbox("Jenis buku", db.JENIS_BUKU)
                     stok = c5.number_input("Eksemplar", min_value=1, max_value=100, value=1, step=1)
+                    harga_pengganti = st.number_input(
+                        "Nilai pengganti per eksemplar (Rp)", min_value=1,
+                        value=db.HARGA_PENGGANTI_DEFAULT, step=1000,
+                        help="Perkiraan biaya membeli kembali satu eksemplar buku ini.",
+                    )
                     simpan = st.form_submit_button("Simpan Buku", type="primary")
 
                 if simpan:
                     try:
-                        new_id = db.add_buku(judul, pengarang, penerbit, int(tahun), jenis_baru, int(stok))
+                        new_id = db.add_buku(
+                            judul, pengarang, penerbit, int(tahun), jenis_baru,
+                            int(stok), int(harga_pengganti),
+                        )
                     except ValueError as e:
                         st.error(str(e))
                     else:
@@ -527,11 +536,20 @@ def halaman_buku() -> None:
                             "Stok total", min_value=0, max_value=100,
                             value=int(b["stok_total"]), step=1, key=f"eb_stok_{pilih}",
                         )
+                        harga_e = st.number_input(
+                            "Nilai pengganti per eksemplar (Rp)", min_value=1,
+                            value=int(b["harga_pengganti"]), step=1000,
+                            key=f"eb_harga_{pilih}",
+                            help="Perbarui sesuai perkiraan biaya membeli kembali satu eksemplar.",
+                        )
                         update = st.form_submit_button("Simpan Perubahan", type="primary")
 
                     if update:
                         try:
-                            db.update_buku(pilih, judul_e, pengarang_e, penerbit_e, int(tahun_e), jenis_e, int(stok_e))
+                            db.update_buku(
+                                pilih, judul_e, pengarang_e, penerbit_e, int(tahun_e),
+                                jenis_e, int(stok_e), int(harga_e),
+                            )
                         except ValueError as e:
                             st.error(str(e))
                         else:
@@ -669,7 +687,8 @@ def halaman_peminjaman() -> None:
 
     st.markdown(
         '<div class="info-strip">📌 Aturan: peminjam harus <b>mahasiswa aktif</b>, masa pinjam <b>7 hari</b>, '
-        'maksimal <b>2 buku</b> dalam satu waktu, dan denda <b>Rp1.000 per buku per hari</b> keterlambatan.</div>',
+        'maksimal <b>2 buku</b> dalam satu waktu, dan denda keterlambatan '
+        '<b>Rp1.000 per buku per hari</b>.</div>',
         unsafe_allow_html=True,
     )
 
@@ -683,68 +702,75 @@ def halaman_peminjaman() -> None:
         elif not buku_tersedia:
             st.warning("Tidak ada buku dengan stok tersedia. Tambahkan stok buku terlebih dahulu.")
         else:
+            form_version = st.session_state.get("_peminjaman_form_version", 0)
+            suffix = str(form_version)
             opsi_a = {a["id_anggota"]: a for a in anggota_aktif}
-            pilih_a = st.selectbox(
-                "Pilih anggota",
-                list(opsi_a.keys()),
-                format_func=lambda k: f"{k} — {opsi_a[k]['nim']} — {opsi_a[k]['nama_lengkap']}",
-                key="pinjam_anggota",
-            )
-            a = opsi_a[pilih_a]
-            aktif_ke = db.hitung_pinjaman_aktif(pilih_a)
-            st.caption(
-                f"Program studi: {a['program_studi'] or '—'}  ·  "
-                f"Peminjaman aktif: {aktif_ke}/{db.MAKS_PINJAM} buku"
-            )
-            if aktif_ke >= db.MAKS_PINJAM:
-                st.warning(
-                    f"Anggota ini sudah meminjam {aktif_ke} buku. Peminjaman berikutnya "
-                    "memerlukan centang izin khusus Kepala Perpustakaan."
-                )
-
             opsi_b = {b["id_buku"]: b for b in buku_tersedia}
-            pilih_b = st.selectbox(
-                "Pilih buku",
-                list(opsi_b.keys()),
-                format_func=lambda k: f"{k} — {opsi_b[k]['judul_buku']} (stok: {opsi_b[k]['stok_tersedia']})",
-                key="pinjam_buku",
-            )
-            b = opsi_b[pilih_b]
-            st.caption(f"Pengarang: {b['pengarang'] or '—'}  ·  Penerbit: {b['penerbit'] or '—'}  ·  Jenis: {b['jenis_buku'] or '—'}")
-
-            c1, c2 = st.columns(2)
-            tanggal_pinjam = c1.date_input(
-                "Tanggal pinjam",
-                value=date.today(),
-                max_value=date.today(),
-                format="DD/MM/YYYY",
-                key="pinjam_tanggal",
-            )
-            c2.text_input(
-                "Tanggal wajib kembali",
-                value=(tanggal_pinjam + timedelta(days=db.MASA_PINJAM)).strftime("%d/%m/%Y"),
-                disabled=True,
-            )
-
-            kondisi_pinjam = st.selectbox(
-                "Kondisi buku sebelum dipinjam",
-                ["Baik", "Rusak Ringan", "Rusak Berat"],
-                key="pinjam_kondisi",
-                help="Catat kondisi awal agar perubahan kondisi saat kembali dapat diketahui.",
-            )
-
-            with st.expander("🔑 Izin khusus / catatan"):
-                izin = st.checkbox(
-                    "Ada persetujuan khusus dari Kepala Perpustakaan (boleh lebih dari 2 buku)",
-                    key="pinjam_izin",
+            with st.form(f"form_peminjaman_{suffix}"):
+                pilih_a = st.selectbox(
+                    "Pilih anggota",
+                    list(opsi_a.keys()),
+                    format_func=lambda k: f"{k} — {opsi_a[k]['nim']} — {opsi_a[k]['nama_lengkap']}",
+                    key=f"pinjam_anggota_{suffix}",
                 )
-                catatan = st.text_area(
-                    "Catatan persetujuan / keterangan",
-                    placeholder="Contoh: Disetujui Kepala Perpustakaan untuk keperluan lomba karya tulis.",
-                    key="pinjam_catatan",
+                a = opsi_a[pilih_a]
+                aktif_ke = db.hitung_pinjaman_aktif(pilih_a)
+                st.caption(
+                    f"Program studi: {a['program_studi'] or '—'}  ·  "
+                    f"Peminjaman aktif: {aktif_ke}/{db.MAKS_PINJAM} buku"
+                )
+                if aktif_ke >= db.MAKS_PINJAM:
+                    st.warning(
+                        f"Anggota ini sudah meminjam {aktif_ke} buku. Peminjaman berikutnya "
+                        "memerlukan centang izin khusus Kepala Perpustakaan."
+                    )
+
+                pilih_b = st.selectbox(
+                    "Pilih buku",
+                    list(opsi_b.keys()),
+                    format_func=lambda k: f"{k} — {opsi_b[k]['judul_buku']} (stok: {opsi_b[k]['stok_tersedia']})",
+                    key=f"pinjam_buku_{suffix}",
+                )
+                b = opsi_b[pilih_b]
+                st.caption(
+                    f"Pengarang: {b['pengarang'] or '—'}  ·  Penerbit: {b['penerbit'] or '—'}  ·  "
+                    f"Jenis: {b['jenis_buku'] or '—'}  ·  Nilai pengganti: {rp(b['harga_pengganti'])}"
                 )
 
-            if st.button("Proses Peminjaman", type="primary", key="btn_pinjam"):
+                c1, c2 = st.columns(2)
+                tanggal_pinjam = c1.date_input(
+                    "Tanggal pinjam",
+                    value=date.today(),
+                    max_value=date.today(),
+                    format="DD/MM/YYYY",
+                    key=f"pinjam_tanggal_{suffix}",
+                )
+                c2.text_input(
+                    "Tanggal wajib kembali",
+                    value=(tanggal_pinjam + timedelta(days=db.MASA_PINJAM)).strftime("%d/%m/%Y"),
+                    disabled=True,
+                )
+
+                kondisi_pinjam = st.selectbox(
+                    "Kondisi buku sebelum dipinjam",
+                    ["Baik", "Rusak Ringan", "Rusak Berat"],
+                    key=f"pinjam_kondisi_{suffix}",
+                    help="Catat kondisi awal agar perubahan kondisi saat kembali dapat diketahui.",
+                )
+
+                with st.expander("🔑 Izin khusus / catatan"):
+                    izin = st.checkbox(
+                        "Ada persetujuan khusus dari Kepala Perpustakaan (boleh lebih dari 2 buku)",
+                        key=f"pinjam_izin_{suffix}",
+                    )
+                    catatan = st.text_area(
+                        "Catatan persetujuan / keterangan",
+                        placeholder="Contoh: Disetujui Kepala Perpustakaan untuk keperluan lomba karya tulis.",
+                        key=f"pinjam_catatan_{suffix}",
+                    )
+                proses = st.form_submit_button("Proses Peminjaman", type="primary")
+
+            if proses:
                 try:
                     id_loan = db.create_loan(
                         pilih_a, pilih_b, tanggal_pinjam, kondisi_pinjam, izin, catatan
@@ -757,6 +783,7 @@ def halaman_peminjaman() -> None:
                         f"dipinjam oleh {a['nama_lengkap']} hingga "
                         f"{(tanggal_pinjam + timedelta(days=db.MASA_PINJAM)).strftime('%d/%m/%Y')}."
                     )
+                    st.session_state["_peminjaman_form_version"] = form_version + 1
                     st.rerun()
 
     st.markdown("---")
@@ -840,16 +867,30 @@ def halaman_pengembalian() -> None:
         hari_telat = max(0, (tanggal_kembali - wajib).days)
         denda_telat = hari_telat * db.DENDA_PER_HARI
         denda_rusak = 0
-        if db.BOBOT_KONDISI[kondisi_kembali] > db.BOBOT_KONDISI[loan["kondisi_pinjam"]]:
-            denda_rusak = DENDA_KONDISI[kondisi_kembali]
+        pengganti_key = f"ret_pengganti_{pilih}"
+        pengganti_diterima = False
+        if kondisi_kembali == "Hilang":
+            pengganti_diterima = st.checkbox(
+                "Edisi setara diterima dan disetujui petugas sebagai pengganti buku hilang",
+                key=pengganti_key,
+                help="Centang hanya setelah buku pengganti diterima dan disetujui petugas.",
+            )
+
+        if pengganti_diterima:
+            denda_rusak = 0
+        elif db.BOBOT_KONDISI[kondisi_kembali] > db.BOBOT_KONDISI[loan["kondisi_pinjam"]]:
+            denda_rusak = db.hitung_denda_kondisi(loan["harga_pengganti"], kondisi_kembali)
         elif kondisi_kembali == "Hilang":
-            denda_rusak = db.DENDA_HILANG
+            denda_rusak = db.hitung_denda_kondisi(loan["harga_pengganti"], kondisi_kembali)
 
         m1, m2 = st.columns(2)
         m1.metric("Hari Terlambat", f"{hari_telat} hari")
         m2.metric("Denda Keterlambatan", rp(denda_telat))
         m3, m4 = st.columns(2)
-        m3.metric("Denda Kerusakan", rp(denda_rusak))
+        m3.metric(
+            "Biaya Penggantian Buku" if kondisi_kembali == "Hilang" else "Denda Kerusakan",
+            rp(denda_rusak),
+        )
         m4.metric("Total Denda", rp(denda_telat + denda_rusak))
 
         if hari_telat:
@@ -857,16 +898,24 @@ def halaman_pengembalian() -> None:
                 f"Terlambat {hari_telat} hari. Denda = {hari_telat} hari × "
                 f"{rp(db.DENDA_PER_HARI)} = {rp(denda_telat)}."
             )
-        if db.BOBOT_KONDISI[kondisi_kembali] > db.BOBOT_KONDISI[loan["kondisi_pinjam"]]:
+        if (
+            not pengganti_diterima
+            and db.BOBOT_KONDISI[kondisi_kembali] > db.BOBOT_KONDISI[loan["kondisi_pinjam"]]
+        ):
             st.warning(
                 f"Kondisi buku berubah dari **{loan['kondisi_pinjam']}** menjadi "
-                f"**{kondisi_kembali}**, dikenakan denda kerusakan {rp(denda_rusak)}."
+                f"**{kondisi_kembali}**, dikenakan denda {rp(denda_rusak)} "
+                f"(berdasarkan nilai pengganti {rp(loan['harga_pengganti'])})."
             )
         if kondisi_kembali == "Hilang":
-            st.error(
-                f"Buku dinyatakan **hilang**. Denda kehilangan {rp(db.DENDA_HILANG)} dan "
-                "jumlah eksemplar koleksi akan dikurangi satu."
-            )
+            if pengganti_diterima:
+                st.success("Buku pengganti setara diterima; biaya kehilangan tidak dikenakan dan stok tetap utuh.")
+            else:
+                st.error(
+                    f"Buku dinyatakan **hilang**. Biaya penggantian 100% sebesar "
+                    f"{rp(loan['harga_pengganti'])}; tanpa pengganti yang disetujui, stok koleksi "
+                    "akan dikurangi satu."
+                )
 
         catatan = st.text_area(
             "Catatan petugas (opsional)",
@@ -876,7 +925,9 @@ def halaman_pengembalian() -> None:
 
         if st.button("Proses Pengembalian", type="primary", key=f"btn_ret_{pilih}"):
             try:
-                hasil = db.return_loan(pilih, tanggal_kembali, kondisi_kembali, catatan)
+                hasil = db.return_loan(
+                    pilih, tanggal_kembali, kondisi_kembali, catatan, pengganti_diterima
+                )
             except ValueError as e:
                 st.error(str(e))
             else:
@@ -889,8 +940,9 @@ def halaman_pengembalian() -> None:
                 st.rerun()
 
     st.caption(
-        "Kebijakan denda: Rusak Ringan Rp10.000 · Rusak Berat Rp50.000 · "
-        "Hilang Rp100.000 · Terlambat Rp1.000/buku/hari."
+        "Kebijakan per buku: terlambat Rp1.000/hari; rusak ringan 10%, rusak berat 50%, "
+        "dan hilang 100% dari nilai pengganti yang tercatat. Buku langka/mahal dapat diganti "
+        "dengan edisi setara setelah persetujuan petugas."
     )
 
 
@@ -946,6 +998,7 @@ def halaman_laporan() -> None:
                     "Denda_Keterlambatan": int(r["denda_keterlambatan"] or 0),
                     "Denda_Kerusakan": int(r["denda_kerusakan"] or 0),
                     "Denda_Akumulasi": int(r["denda_akumulasi"] or 0),
+                    "Pengganti_Diterima": "Ya" if r.get("pengganti_diterima") else "Tidak",
                     "Izin_Khusus": "Ya" if r["izin_khusus"] else "Tidak",
                     "Catatan": r["catatan"] or "",
                 }
@@ -991,9 +1044,9 @@ def halaman_laporan() -> None:
             | Komponen | Nilai |
             |---|---|
             | Denda keterlambatan | Rp1.000 × jumlah hari terlambat (per buku) |
-            | Rusak ringan | Rp10.000 |
-            | Rusak berat | Rp50.000 |
-            | Buku hilang | Rp100.000 |
+            | Rusak ringan | 10% dari nilai pengganti buku |
+            | Rusak berat/tidak layak pakai | 50% dari nilai pengganti buku |
+            | Buku hilang | 100% dari nilai pengganti; Rp0 jika edisi setara diterima dan disetujui petugas |
             | Masa pinjam | 7 hari |
             | Batas peminjaman | 2 buku per anggota |
             """
@@ -1020,6 +1073,8 @@ def halaman_tentang() -> None:
         - Masa peminjaman **7 hari**.
         - Maksimal **2 buku** dalam satu waktu.
         - Denda keterlambatan **Rp1.000 per buku per hari**.
+        - Kerusakan ringan dikenai **10%**, rusak berat **50%**, dan kehilangan **100%** dari nilai pengganti per eksemplar.
+        - Buku langka atau mahal dapat diganti dengan edisi setara setelah diserahkan dan disetujui petugas; jika tidak, biaya mengikuti nilai pengganti yang tercatat.
         - Buku harus dikembalikan dalam kondisi baik.
         """
     )
@@ -1028,11 +1083,11 @@ def halaman_tentang() -> None:
     st.dataframe(
         pd.DataFrame(
             [
-                ("Buku dikembalikan rusak", "Petugas mencatat kondisi buku sebelum dan setelah dipinjam; denda kerusakan dihitung otomatis."),
+                ("Buku dikembalikan rusak", "Petugas mencatat kondisinya; denda dihitung sebagai 10% atau 50% dari nilai pengganti buku."),
                 ("Mahasiswa terlambat mengembalikan", "Sistem menghitung denda Rp1.000 per buku per hari secara otomatis."),
                 ("Ingin meminjam lebih dari 2 buku", "Diperlukan izin khusus Kepala Perpustakaan yang dicatat pada transaksi."),
                 ("Mahasiswa tidak aktif ingin meminjam", "Sistem memeriksa status keaktifan sebelum transaksi diproses."),
-                ("Buku hilang", "Petugas mencatat kehilangan, denda kehilangan diterapkan, stok koleksi dikurangi."),
+                ("Buku mahal atau hilang", "Biaya kehilangan sebesar nilai pengganti; biaya menjadi Rp0 jika edisi setara diterima dan disetujui petugas."),
             ],
             columns=["Permasalahan", "Solusi pada Sistem"],
         ),
@@ -1054,17 +1109,17 @@ def halaman_tentang() -> None:
 
     st.markdown("### Skema Basis Data (SQLite)")
     st.code(
-        """buku(id_buku PK, judul_buku, pengarang, penerbit, tahun_terbit,
-      jenis_buku, stok_total, stok_tersedia)
+                """buku(id_buku PK, judul_buku, pengarang, penerbit, tahun_terbit,
+            jenis_buku, harga_pengganti, stok_total, stok_tersedia)
 
 anggota(id_anggota PK, nim UNIQUE, nama_lengkap, nomor_telepon,
         email, program_studi, status_aktif)
 
-peminjaman(id_peminjaman PK, id_anggota FK, id_buku FK,
+peminjaman(id_peminjaman PK, id_anggota FK, id_buku FK, harga_pengganti,
            tanggal_pinjam, tanggal_wajib_kembali,
            tanggal_realisasi_kembali, kondisi_pinjam, kondisi_kembali,
            denda_keterlambatan, denda_kerusakan, denda_akumulasi,
-           status, izin_khusus, catatan)""",
+           pengganti_diterima, status, izin_khusus, catatan)""",
         language="text",
     )
 
@@ -1118,7 +1173,9 @@ with st.sidebar:
         <div class="side-list">
             Masa pinjam <b>7 hari</b><br>
             Maksimal <b>2 buku</b><br>
-            Denda <b>Rp1.000</b> / buku / hari<br>
+            Terlambat <b>Rp1.000</b> / buku / hari<br>
+            Kerusakan <b>10%–50%</b> nilai pengganti<br>
+            Kehilangan <b>100%</b> nilai pengganti<br>
             Peminjam harus <b>aktif</b>
         </div>
         """,

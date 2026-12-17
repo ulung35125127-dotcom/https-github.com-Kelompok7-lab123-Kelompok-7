@@ -28,12 +28,12 @@ jika belum ada).
 ## Fitur
 
 - **Ringkasan** — statistik koleksi, peminjaman aktif, keterlambatan, dan denda.
-- **Koleksi Buku** — tambah, edit, hapus, pencarian, filter jenis, dan pengelolaan stok.
+- **Koleksi Buku** — tambah, edit, hapus, pencarian, filter jenis, pengelolaan stok, dan nilai pengganti per eksemplar.
 - **Anggota** — pendaftaran anggota, NIM unik, status aktif/nonaktif.
 - **Peminjaman** — validasi status anggota, stok, maksimal 2 buku, izin khusus Kepala
   Perpustakaan, pencatatan kondisi awal buku, dan jatuh tempo otomatis 7 hari.
-- **Pengembalian** — perhitungan denda keterlambatan otomatis (Rp1.000/buku/hari),
-  denda kerusakan (Rp10.000 / Rp50.000), dan kehilangan (Rp100.000).
+- **Pengembalian** — denda keterlambatan Rp1.000 per buku per hari; kerusakan ringan 10%,
+  kerusakan berat 50%, dan kehilangan 100% dari nilai pengganti per eksemplar.
 - **Laporan & Denda** — riwayat transaksi, rekap denda per anggota, unduh CSV.
 
 ## Aturan yang diterapkan
@@ -43,10 +43,15 @@ jika belum ada).
 | Masa peminjaman | 7 hari |
 | Maksimal peminjaman | 2 buku per anggota |
 | Denda keterlambatan | Rp1.000 per buku per hari |
-| Denda rusak ringan | Rp10.000 |
-| Denda rusak berat | Rp50.000 |
-| Denda buku hilang | Rp100.000 |
+| Denda rusak ringan | 10% dari nilai pengganti buku |
+| Denda rusak berat/tidak layak pakai | 50% dari nilai pengganti buku |
+| Kehilangan | 100% dari nilai pengganti; Rp0 jika edisi setara diterima dan disetujui petugas |
 | Peminjam | Harus mahasiswa aktif dengan NIM |
+
+Nilai pengganti dicatat untuk setiap judul dan sebaiknya diperbarui sesuai bukti harga atau biaya pengadaan ulang. Nilai pada data contoh hanya estimasi.
+Untuk buku langka atau mahal, peminjam dapat menyerahkan edisi setara. Setelah buku diterima
+dan disetujui petugas, biaya penggantian tidak dikenakan; jika tidak, biaya mengikuti nilai yang
+tercatat. Denda keterlambatan tetap dihitung terpisah.
 
 ## Struktur proyek
 
