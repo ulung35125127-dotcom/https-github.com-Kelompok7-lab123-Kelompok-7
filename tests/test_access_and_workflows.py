@@ -201,6 +201,8 @@ def test_login_form_authenticates_and_form_resets_after_success(app_context, mon
     app_path = Path(__file__).resolve().parents[1] / "app.py"
     at = AppTest.from_file(app_path, default_timeout=20).run()
     assert not at.exception
+    assert {widget.label for widget in at.text_input} >= {"Username", "Password"}
+    assert not at.selectbox
     at.text_input(key="login_username").set_value("member-test")
     at.text_input(key="login_password").set_value("Student-Test!2026")
     next(button for button in at.button if button.label == "Login").click().run()

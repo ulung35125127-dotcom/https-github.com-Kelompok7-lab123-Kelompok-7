@@ -267,10 +267,14 @@ def halaman_penyiapan_akun() -> None:
 
 
 def halaman_login() -> None:
-    page_header("🔑", "Login Perpustakaan POLINES", "Masuk menggunakan akun yang diberikan oleh Staf Admin Perpus.")
+    page_header(
+        "🔑",
+        "Login Perpustakaan POLINES",
+        "Masukkan username dan password. Role dan dashboard ditentukan otomatis dari akun Anda.",
+    )
     with st.form("form_login"):
         username = st.text_input("Username", key="login_username")
-        password = st.text_input("Sandi", type="password", key="login_password")
+        password = st.text_input("Password", type="password", key="login_password")
         submit = st.form_submit_button("Login", type="primary")
     if submit:
         user = db.authenticate_user(username, password)
