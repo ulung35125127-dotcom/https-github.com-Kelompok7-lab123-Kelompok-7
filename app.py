@@ -7,6 +7,7 @@ Menjalankan aplikasi:
 """
 
 import inspect
+import os
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -220,6 +221,66 @@ def show_flash() -> None:
         st.success(pesan, icon="✅")
 
 
+def configured_bootstrap_token() -> str:
+    try:
+        token = st.secrets.get("PERPUSTAKAAN_BOOTSTRAP_TOKEN", "")
+    except Exception:
+        token = ""
+    return str(token or os.environ.get("PERPUSTAKAAN_BOOTSTRAP_TOKEN", ""))
+
+
+def halaman_penyiapan_akun() -> None:
+    page_header("🔐", "Penyiapan Akun", "Buat akun awal untuk tiga peran. Sandi disimpan dalam bentuk hash.")
+    setup_token = configured_bootstrap_token()
+    if not setup_token:
+        st.error("Token penyiapan belum dikonfigurasi. Atur PERPUSTAKAAN_BOOTSTRAP_TOKEN di environment atau Streamlit Secrets.")
+        return
+
+    with st.form("form_penyiapan_akun"):
+        token = st.text_input("Token penyiapan", type="password", key="setup_token")
+        st.markdown("#### Mahasiswa / Anggota Perpustakaan")
+        student_username = st.text_input("Username mahasiswa", key="setup_student_username")
+        student_password = st.text_input("Sandi mahasiswa", type="password", key="setup_student_password")
+        member_id = st.text_input("ID anggota mahasiswa", placeholder="Contoh: A007", key="setup_member_id")
+        st.markdown("#### Staf Perpustakaan / Staf Admin Perpus")
+        staff_username = st.text_input("Username staf", key="setup_staff_username")
+        staff_password = st.text_input("Sandi staf", type="password", key="setup_staff_password")
+        st.markdown("#### Kepala Perpustakaan")
+        head_username = st.text_input("Username kepala", key="setup_head_username")
+        head_password = st.text_input("Sandi kepala", type="password", key="setup_head_password")
+        submit = st.form_submit_button("Buat Akun", type="primary")
+
+    if submit:
+        accounts = [
+            {"username": student_username, "password": student_password,
+             "role": "student", "member_id": member_id.strip()},
+            {"username": staff_username, "password": staff_password, "role": "staff"},
+            {"username": head_username, "password": head_password, "role": "head"},
+        ]
+        try:
+            db.bootstrap_user_accounts(token, setup_token, accounts)
+        except (ValueError, db.PermissionDenied) as exc:
+            st.error(str(exc))
+        else:
+            flash("Akun tiga peran berhasil dibuat. Silakan login.")
+            st.rerun()
+
+
+def halaman_login() -> None:
+    page_header("🔑", "Login Perpustakaan POLINES", "Masuk menggunakan akun yang diberikan oleh Staf Admin Perpus.")
+    with st.form("form_login"):
+        username = st.text_input("Username", key="login_username")
+        password = st.text_input("Sandi", type="password", key="login_password")
+        submit = st.form_submit_button("Login", type="primary")
+    if submit:
+        user = db.authenticate_user(username, password)
+        if user is None:
+            st.error("Username atau sandi tidak valid, atau akun tidak aktif.")
+        else:
+            st.session_state["user_id"] = user["id_user"]
+            st.rerun()
+
+
 def page_header(icon: str, title: str, subtitle: str) -> None:
     st.markdown(
         f"""
@@ -328,11 +389,16 @@ def ringkasan_denda(rows: list[dict]) -> dict:
 # ---------------------------------------------------------------------------
 # Halaman: Ringkasan
 # ---------------------------------------------------------------------------
-def halaman_ringkasan() -> None:
+def halaman_ringkasan(actor_id: int, role: str) -> None:
+    dashboard_label = {
+        "student": "DASHBOARD MAHASISWA / ANGGOTA",
+        "staff": "DASHBOARD OPERASIONAL STAF",
+        "head": "DASHBOARD PENGAWASAN KEPALA PERPUSTAKAAN",
+    }[role]
     st.markdown(
-        """
+        f"""
         <div class="hero">
-            <div class="hero-eyebrow">SISTEM PERPUSTAKAAN · KELOMPOK 7</div>
+            <div class="hero-eyebrow">{dashboard_label} · KELOMPOK 7</div>
             <h1>Perpustakaan Politeknik Negeri Semarang</h1>
             <p>Sistem peminjaman dan pengembalian buku untuk mengelola koleksi, anggota,
             transaksi, serta perhitungan denda keterlambatan secara otomatis.</p>
@@ -348,7 +414,7 @@ def halaman_ringkasan() -> None:
     )
     show_flash()
 
-    s = db.statistik()
+    s = db.statistik(actor_id)
 
     c1, c2, c3 = st.columns(3)
     c1.metric("Judul Buku", s["total_judul"], f"{s['total_eksemplar']} eksemplar")
@@ -386,7 +452,7 @@ def halaman_ringkasan() -> None:
 
     st.markdown("---")
 
-    semua = db.list_peminjaman()
+    semua = db.list_peminjaman(actor_id)
     kiri, kanan = st.columns(2, gap="large")
 
     with kiri:
@@ -426,7 +492,7 @@ def halaman_ringkasan() -> None:
     st.markdown("---")
 
     st.subheader("⏳ Peminjaman Sedang Berjalan")
-    aktif = db.list_peminjaman_aktif()
+    aktif = db.list_peminjaman_aktif(actor_id)
     if aktif:
         tampil_tabel(df_peminjaman(aktif), height=260)
     else:
@@ -443,28 +509,35 @@ def halaman_ringkasan() -> None:
 # ---------------------------------------------------------------------------
 # Halaman: Koleksi Buku
 # ---------------------------------------------------------------------------
-def halaman_buku() -> None:
+def halaman_buku(actor_id: int, role: str) -> None:
     page_header("📚", "Koleksi Buku", "Kelola data buku, stok eksemplar, pengarang, penerbit, dan jenis koleksi.")
     show_flash()
 
-    semua_buku = db.list_buku()
+    semua_buku = db.list_buku(actor_id)
     c1, c2, c3 = st.columns(3)
     c1.metric("Judul Terdaftar", len(semua_buku))
     c2.metric("Total Eksemplar", sum(int(b["stok_total"]) for b in semua_buku))
     c3.metric("Stok Tersedia", sum(int(b["stok_tersedia"]) for b in semua_buku))
 
-    tab_daftar, tab_kelola = st.tabs(["📖 Daftar Buku", "➕ Kelola Buku"])
+    tabs = st.tabs(["📖 Daftar Buku", "➕ Kelola Buku"]) if role == "staff" else [st.container()]
+    tab_daftar = tabs[0]
 
     with tab_daftar:
         f1, f2 = st.columns([2, 1])
         cari = f1.text_input("Cari buku", placeholder="Judul, pengarang, penerbit, atau ID...", key="cari_buku")
         jenis = f2.selectbox("Jenis buku", ["Semua"] + db.JENIS_BUKU, key="filter_jenis")
-        rows = db.list_buku(cari, jenis)
+        rows = db.list_buku(actor_id, cari, jenis)
         st.caption(f"{len(rows)} buku ditemukan")
         st.caption("Nilai buku contoh adalah estimasi per eksemplar; sesuaikan dengan nota atau harga katalog terbaru.")
         tampil_tabel(df_buku(rows))
 
-    with tab_kelola:
+    if role == "staff":
+        tab_kelola = tabs[1]
+    else:
+        tab_kelola = None
+
+    if tab_kelola is not None:
+      with tab_kelola:
         kiri, kanan = st.columns(2, gap="large")
 
         with kiri:
@@ -493,6 +566,7 @@ def halaman_buku() -> None:
                 if simpan:
                     try:
                         new_id = db.add_buku(
+                            actor_id,
                             judul, pengarang, penerbit, int(tahun), jenis_baru,
                             int(stok), int(harga_pengganti),
                         )
@@ -547,6 +621,7 @@ def halaman_buku() -> None:
                     if update:
                         try:
                             db.update_buku(
+                                actor_id,
                                 pilih, judul_e, pengarang_e, penerbit_e, int(tahun_e),
                                 jenis_e, int(stok_e), int(harga_e),
                             )
@@ -556,27 +631,39 @@ def halaman_buku() -> None:
                             flash(f"Data buku {pilih} berhasil diperbarui.")
                             st.rerun()
 
-                    with st.expander("🗑️ Hapus buku"):
-                        st.caption("Buku yang sudah memiliki riwayat peminjaman tidak dapat dihapus.")
-                        yakin = st.checkbox("Saya yakin ingin menghapus buku ini", key=f"cek_hapus_buku_{pilih}")
-                        if st.button("Hapus Buku", key=f"btn_hapus_buku_{pilih}", disabled=not yakin):
+                    with st.expander("📦 Arsip buku"):
+                        st.caption("Arsip menyembunyikan buku dari katalog aktif tanpa menghapus riwayat transaksi.")
+                        yakin = st.checkbox("Saya yakin ingin mengarsipkan buku ini", key=f"cek_arsip_buku_{pilih}")
+                        if st.button("Arsipkan Buku", key=f"btn_arsip_buku_{pilih}", disabled=not yakin):
                             try:
-                                db.delete_buku(pilih)
+                                db.archive_buku(actor_id, pilih)
                             except ValueError as e:
                                 st.error(str(e))
                             else:
-                                flash(f"Buku {pilih} berhasil dihapus.")
+                                flash(f"Buku {pilih} berhasil diarsipkan.")
                                 st.rerun()
+
+                    with st.expander("📚 Buku yang diarsipkan"):
+                        arsip = [b for b in db.list_buku(actor_id, include_archived=True) if b["archived_at"]]
+                        if arsip:
+                            for item in arsip:
+                                c1, c2 = st.columns([3, 1])
+                                c1.write(f"{item['id_buku']} — {item['judul_buku']}")
+                                if c2.button("Pulihkan", key=f"pulihkan_{item['id_buku']}"):
+                                    db.restore_buku(actor_id, item["id_buku"])
+                                    st.rerun()
+                        else:
+                            st.caption("Belum ada buku yang diarsipkan.")
 
 
 # ---------------------------------------------------------------------------
 # Halaman: Anggota
 # ---------------------------------------------------------------------------
-def halaman_anggota() -> None:
+def halaman_anggota(actor_id: int) -> None:
     page_header("👥", "Data Anggota", "Kelola anggota perpustakaan dan status keaktifannya sebelum bertransaksi.")
     show_flash()
 
-    semua = db.list_anggota()
+    semua = db.list_anggota(actor_id)
     c1, c2, c3 = st.columns(3)
     c1.metric("Total Anggota", len(semua))
     c2.metric("Anggota Aktif", sum(1 for a in semua if a["status_aktif"]))
@@ -586,7 +673,7 @@ def halaman_anggota() -> None:
 
     with tab_daftar:
         cari = st.text_input("Cari anggota", placeholder="Nama, NIM, atau ID anggota...", key="cari_anggota")
-        rows = db.list_anggota(cari)
+        rows = db.list_anggota(actor_id, cari)
         st.caption(f"{len(rows)} anggota ditemukan")
         tampil_tabel(df_anggota(rows))
 
@@ -610,7 +697,7 @@ def halaman_anggota() -> None:
 
                 if simpan:
                     try:
-                        new_id = db.add_anggota(nim, nama, telepon, email, prodi, aktif)
+                        new_id = db.add_anggota(actor_id, nim, nama, telepon, email, prodi, aktif)
                     except ValueError as e:
                         st.error(str(e))
                     else:
@@ -652,23 +739,23 @@ def halaman_anggota() -> None:
 
                     if update:
                         try:
-                            db.update_anggota(pilih, nim_e, nama_e, telepon_e, email_e, prodi_e, aktif_e)
+                            db.update_anggota(actor_id, pilih, nim_e, nama_e, telepon_e, email_e, prodi_e, aktif_e)
                         except ValueError as e:
                             st.error(str(e))
                         else:
                             flash(f"Data anggota {pilih} berhasil diperbarui.")
                             st.rerun()
 
-                    with st.expander("🗑️ Hapus anggota"):
-                        st.caption("Anggota yang memiliki riwayat peminjaman tidak dapat dihapus.")
-                        yakin = st.checkbox("Saya yakin ingin menghapus anggota ini", key=f"cek_hapus_anggota_{pilih}")
-                        if st.button("Hapus Anggota", key=f"btn_hapus_anggota_{pilih}", disabled=not yakin):
+                    with st.expander("🚫 Nonaktifkan anggota"):
+                        st.caption("Data anggota dan riwayat transaksi tetap disimpan.")
+                        yakin = st.checkbox("Saya yakin ingin menonaktifkan anggota ini", key=f"cek_nonaktif_anggota_{pilih}")
+                        if st.button("Nonaktifkan Anggota", key=f"btn_nonaktif_anggota_{pilih}", disabled=not yakin):
                             try:
-                                db.delete_anggota(pilih)
+                                db.delete_anggota(actor_id, pilih)
                             except ValueError as e:
                                 st.error(str(e))
                             else:
-                                flash(f"Anggota {pilih} berhasil dihapus.")
+                                flash(f"Anggota {pilih} berhasil dinonaktifkan.")
                                 st.rerun()
 
 
@@ -704,136 +791,112 @@ def halaman_peminjaman() -> None:
         else:
             form_version = st.session_state.get("_peminjaman_form_version", 0)
             suffix = str(form_version)
-            opsi_a = {a["id_anggota"]: a for a in anggota_aktif}
-            opsi_b = {b["id_buku"]: b for b in buku_tersedia}
-            with st.form(f"form_peminjaman_{suffix}"):
-                pilih_a = st.selectbox(
-                    "Pilih anggota",
-                    list(opsi_a.keys()),
-                    format_func=lambda k: f"{k} — {opsi_a[k]['nim']} — {opsi_a[k]['nama_lengkap']}",
-                    key=f"pinjam_anggota_{suffix}",
-                )
-                a = opsi_a[pilih_a]
-                aktif_ke = db.hitung_pinjaman_aktif(pilih_a)
-                st.caption(
-                    f"Program studi: {a['program_studi'] or '—'}  ·  "
-                    f"Peminjaman aktif: {aktif_ke}/{db.MAKS_PINJAM} buku"
-                )
-                if aktif_ke >= db.MAKS_PINJAM:
-                    st.warning(
-                        f"Anggota ini sudah meminjam {aktif_ke} buku. Peminjaman berikutnya "
-                        "memerlukan centang izin khusus Kepala Perpustakaan."
-                    )
-
-                pilih_b = st.selectbox(
-                    "Pilih buku",
-                    list(opsi_b.keys()),
-                    format_func=lambda k: f"{k} — {opsi_b[k]['judul_buku']} (stok: {opsi_b[k]['stok_tersedia']})",
-                    key=f"pinjam_buku_{suffix}",
-                )
-                b = opsi_b[pilih_b]
-                st.caption(
-                    f"Pengarang: {b['pengarang'] or '—'}  ·  Penerbit: {b['penerbit'] or '—'}  ·  "
-                    f"Jenis: {b['jenis_buku'] or '—'}  ·  Nilai pengganti: {rp(b['harga_pengganti'])}"
+            def halaman_peminjaman(actor_id: int, role: str) -> None:
+                db.require_permission(actor_id, "submit_loan_request")
+                page_header("📝", "Pengajuan Peminjaman", "Ajukan buku; permohonan lebih dari dua buku menunggu keputusan Kepala Perpustakaan.")
+                show_flash()
+                st.markdown(
+                    '<div class="info-strip">Masa pinjam 7 hari. Batas normal 2 buku; pengajuan di atas batas '
+                    'baru dapat diproses staf setelah disetujui Kepala Perpustakaan.</div>',
+                    unsafe_allow_html=True,
                 )
 
-                c1, c2 = st.columns(2)
-                tanggal_pinjam = c1.date_input(
-                    "Tanggal pinjam",
-                    value=date.today(),
-                    max_value=date.today(),
-                    format="DD/MM/YYYY",
-                    key=f"pinjam_tanggal_{suffix}",
-                )
-                c2.text_input(
-                    "Tanggal wajib kembali",
-                    value=(tanggal_pinjam + timedelta(days=db.MASA_PINJAM)).strftime("%d/%m/%Y"),
-                    disabled=True,
-                )
-
-                kondisi_pinjam = st.selectbox(
-                    "Kondisi buku sebelum dipinjam",
-                    ["Baik", "Rusak Ringan", "Rusak Berat"],
-                    key=f"pinjam_kondisi_{suffix}",
-                    help="Catat kondisi awal agar perubahan kondisi saat kembali dapat diketahui.",
-                )
-
-                with st.expander("🔑 Izin khusus / catatan"):
-                    izin = st.checkbox(
-                        "Ada persetujuan khusus dari Kepala Perpustakaan (boleh lebih dari 2 buku)",
-                        key=f"pinjam_izin_{suffix}",
-                    )
-                    catatan = st.text_area(
-                        "Catatan persetujuan / keterangan",
-                        placeholder="Contoh: Disetujui Kepala Perpustakaan untuk keperluan lomba karya tulis.",
-                        key=f"pinjam_catatan_{suffix}",
-                    )
-                proses = st.form_submit_button("Proses Peminjaman", type="primary")
-
-            if proses:
-                try:
-                    id_loan = db.create_loan(
-                        pilih_a, pilih_b, tanggal_pinjam, kondisi_pinjam, izin, catatan
-                    )
-                except ValueError as e:
-                    st.error(str(e))
+                books = [b for b in db.list_buku(actor_id) if int(b["stok_tersedia"]) > 0]
+                if not books:
+                    st.info("Belum ada buku dengan stok tersedia.")
                 else:
-                    flash(
-                        f"Peminjaman TRX-{id_loan:04d} berhasil. \"{b['judul_buku']}\" "
-                        f"dipinjam oleh {a['nama_lengkap']} hingga "
-                        f"{(tanggal_pinjam + timedelta(days=db.MASA_PINJAM)).strftime('%d/%m/%Y')}."
-                    )
-                    st.session_state["_peminjaman_form_version"] = form_version + 1
-                    st.rerun()
+                    version = st.session_state.get("_peminjaman_form_version", 0)
+                    suffix = str(version)
+                    with st.container(border=True):
+                        st.markdown("#### Pengajuan Buku")
+                        members = db.list_anggota(actor_id, hanya_aktif=True) if role == "staff" else []
+                        if role == "staff" and not members:
+                            st.warning("Tambahkan anggota aktif sebelum membuat pengajuan.")
+                        else:
+                            member = db.get_own_member(actor_id) if role == "student" else None
+                            member_options = {a["id_anggota"]: a for a in members}
+                            with st.form(f"form_peminjaman_{suffix}"):
+                                if role == "staff":
+                                    member_id = st.selectbox(
+                                        "Pilih anggota", list(member_options),
+                                        format_func=lambda key: f"{key} — {member_options[key]['nim']} — {member_options[key]['nama_lengkap']}",
+                                        key=f"pinjam_anggota_{suffix}",
+                                    )
+                                else:
+                                    member_id = member["id_anggota"]
+                                    st.write(f"Anggota: {member['nama_lengkap']} · NIM {member['nim']}")
+                                book_options = {b["id_buku"]: b for b in books}
+                                selected_books = st.multiselect(
+                                    "Pilih buku", list(book_options),
+                                    format_func=lambda key: f"{key} — {book_options[key]['judul_buku']} (stok {book_options[key]['stok_tersedia']}; nilai {rp(book_options[key]['harga_pengganti'])})",
+                                    key=f"pinjam_buku_{suffix}",
+                                )
+                                catatan = st.text_area(
+                                    "Tujuan / catatan pengajuan",
+                                    key=f"pinjam_catatan_{suffix}",
+                                )
+                                submit = st.form_submit_button("Ajukan Peminjaman", type="primary")
+                            if submit:
+                                try:
+                                    request_id = db.submit_loan_request(actor_id, member_id, selected_books)
+                                except (ValueError, db.PermissionDenied) as exc:
+                                    st.error(str(exc))
+                                else:
+                                    status_message = (
+                                        "Menunggu persetujuan Kepala Perpustakaan" if len(selected_books) > db.MAKS_PINJAM
+                                        else "Menunggu diproses Staf Perpustakaan"
+                                    )
+                                    flash(f"Pengajuan REQ-{request_id:04d} dibuat. {status_message}.")
+                                    st.session_state["_peminjaman_form_version"] = version + 1
+                                    st.rerun()
+                            if role == "staff":
+                                requests = db.list_loan_requests(actor_id)
+                                pending = [r for r in requests if r["status"] in ("pending_staff", "approved")]
+                                st.markdown("#### Proses Permohonan")
+                                if pending:
+                                    request_map = {r["id_request"]: r for r in pending}
+                                    selected_request = st.selectbox(
+                                        "Pilih permohonan siap diproses", list(request_map),
+                                        format_func=lambda key: f"REQ-{key:04d} — {request_map[key]['nama_lengkap']} — {request_map[key]['buku']} — {request_map[key]['status']}",
+                                        key="proses_request_pilih",
+                                    )
+                                    c1, c2 = st.columns(2)
+                                    tanggal_pinjam = c1.date_input(
+                                        "Tanggal pinjam", value=date.today(), max_value=date.today(),
+                                        format="DD/MM/YYYY", key="proses_request_tanggal",
+                                    )
+                                    kondisi = c2.selectbox(
+                                        "Kondisi awal buku", ["Baik", "Rusak Ringan", "Rusak Berat"],
+                                        key="proses_request_kondisi",
+                                    )
+                                    if st.button("Proses Permohonan", type="primary", key="proses_request_button"):
+                                        try:
+                                            loan_ids = db.process_loan_request(
+                                                actor_id, selected_request, tanggal_pinjam, kondisi
+                                            )
+                                        except (ValueError, db.PermissionDenied) as exc:
+                                            st.error(str(exc))
+                                        else:
+                                            flash(f"Permohonan berhasil diproses menjadi {len(loan_ids)} transaksi.")
+                                            st.rerun()
+                                else:
+                                    st.info("Tidak ada permohonan yang menunggu pemrosesan staf.")
 
-    st.markdown("---")
-    st.subheader("⏳ Daftar Peminjaman Aktif")
-    aktif = db.list_peminjaman_aktif()
-    if aktif:
-        st.caption(f"{len(aktif)} transaksi belum dikembalikan. Denda pada tabel adalah estimasi jika dikembalikan hari ini.")
-        tampil_tabel(df_peminjaman(aktif), height=300)
-    else:
-        st.success("Tidak ada peminjaman aktif.", icon="🎉")
+                st.markdown("---")
+                requests = db.list_loan_requests(actor_id)
+                st.subheader("Permohonan Saya" if role == "student" else "Riwayat Permohonan")
+                if requests:
+                    tampil_tabel(pd.DataFrame([
+                        {"ID": f"REQ-{r['id_request']:04d}", "Anggota": r["nama_lengkap"],
+                         "Buku": r["buku"], "Status": r["status"], "Khusus": "Ya" if r["is_special"] else "Tidak"}
+                        for r in requests
+                    ]))
+                else:
+                    st.info("Belum ada permohonan.")
 
-    with st.expander("ℹ️ Catatan validasi sistem"):
-        st.markdown(
-            """
-            - Anggota dengan status **nonaktif** ditolak oleh sistem.
-            - Buku dengan **stok 0** tidak muncul pada pilihan peminjaman.
-            - Peminjaman **lebih dari 2 buku** ditolak kecuali dicentang izin khusus dan diberi catatan.
-            - Buku yang **masih dipinjam** oleh anggota yang sama tidak dapat dipinjam ulang.
-            - Tanggal wajib kembali dihitung otomatis **7 hari** dari tanggal pinjam.
-            """
-        )
-
-
-# ---------------------------------------------------------------------------
-# Halaman: Pengembalian
-# ---------------------------------------------------------------------------
-def halaman_pengembalian() -> None:
-    page_header("🔄", "Pengembalian Buku", "Proses pengembalian, catat kondisi akhir buku, dan hitung denda secara otomatis.")
-    show_flash()
-
-    aktif = db.list_peminjaman_aktif()
-    if not aktif:
-        st.success("Tidak ada buku yang perlu dikembalikan saat ini. Semua peminjaman sudah selesai.", icon="🎉")
-        return
-
-    opsi = {int(r["id_peminjaman"]): r for r in aktif}
-
-    def label(loan_id: int) -> str:
-        r = opsi[loan_id]
-        return (
-            f"TRX-{loan_id:04d} — {r['nama_lengkap']} ({r['nim']}) — "
-            f"{r['judul_buku']} — jatuh tempo {tgl_short(r['tanggal_wajib_kembali'])}"
-        )
-
-    pilih = st.selectbox("Pilih transaksi peminjaman", list(opsi.keys()), format_func=label, key="ret_pilih")
-    loan = opsi[pilih]
-
-    pinjam = date.fromisoformat(loan["tanggal_pinjam"])
-    wajib = date.fromisoformat(loan["tanggal_wajib_kembali"])
-
+                aktif = db.list_peminjaman_aktif(actor_id)
+                st.subheader("Pinjaman Aktif Saya" if role == "student" else "Peminjaman Aktif")
+                tampil_tabel(df_peminjaman(aktif), height=300)
     st.markdown(
         f"""
         <div class="info-strip">
@@ -1115,11 +1178,21 @@ def halaman_tentang() -> None:
 anggota(id_anggota PK, nim UNIQUE, nama_lengkap, nomor_telepon,
         email, program_studi, status_aktif)
 
+users(id_user PK, username UNIQUE, password_hash, role, member_id FK,
+      is_active, created_at)
+
 peminjaman(id_peminjaman PK, id_anggota FK, id_buku FK, harga_pengganti,
            tanggal_pinjam, tanggal_wajib_kembali,
            tanggal_realisasi_kembali, kondisi_pinjam, kondisi_kembali,
            denda_keterlambatan, denda_kerusakan, denda_akumulasi,
-           pengganti_diterima, status, izin_khusus, catatan)""",
+       pengganti_diterima, status, izin_khusus, catatan)
+
+loan_requests(id_request PK, member_id FK, submitted_by FK, is_special,
+          status, request_note, decision_by FK, decision_note, requested_at)
+loan_request_items(id_item PK, request_id FK, book_id FK)
+
+audit_log(id_audit PK, actor_id, actor_username, actor_role, action,
+      outcome, target_type, target_id, details, created_at)""",
         language="text",
     )
 
@@ -1143,14 +1216,264 @@ peminjaman(id_peminjaman PK, id_anggota FK, id_buku FK, harga_pengganti,
         """
         ### Teknologi
         Aplikasi dibangun dengan **Streamlit** (antarmuka) dan **SQLite** (basis data lokal).
-        Tidak diperlukan proses login; aplikasi dijalankan secara lokal oleh petugas perpustakaan.
+        Pengguna login sebagai Mahasiswa/Anggota, Staf Perpustakaan/Admin, atau Kepala
+        Perpustakaan. Hak akses operasi dan data diputuskan di backend; akun menggunakan sandi
+        ter-hash, sementara ganti sandi hanya diizinkan bagi Staf Admin Perpus.
+        Pada Streamlit Community Cloud, SQLite bersifat sementara dan dapat kembali ke data
+        contoh saat aplikasi di-restart atau di-deploy ulang.
         """
     )
+
+
+def halaman_peminjaman(actor_id: int, role: str) -> None:
+    db.require_permission(actor_id, "submit_loan_request")
+    page_header("📝", "Pengajuan Peminjaman", "Ajukan buku; pengajuan di atas dua buku perlu persetujuan Kepala Perpustakaan.")
+    show_flash()
+    books = [b for b in db.list_buku(actor_id) if int(b["stok_tersedia"]) > 0]
+    members = db.list_anggota(actor_id, hanya_aktif=True) if role == "staff" else []
+    member = db.get_own_member(actor_id) if role == "student" else None
+    version = st.session_state.get("_peminjaman_form_version", 0)
+    suffix = str(version)
+
+    if not books:
+        st.info("Belum ada buku dengan stok tersedia.")
+    elif role == "staff" and not members:
+        st.warning("Tambahkan anggota aktif sebelum membuat pengajuan.")
+    else:
+        book_options = {book["id_buku"]: book for book in books}
+        member_options = {item["id_anggota"]: item for item in members}
+        with st.form(f"form_peminjaman_{suffix}"):
+            if role == "staff":
+                member_id = st.selectbox(
+                    "Pilih anggota", list(member_options),
+                    format_func=lambda key: f"{key} — {member_options[key]['nim']} — {member_options[key]['nama_lengkap']}",
+                    key=f"pinjam_anggota_{suffix}",
+                )
+            else:
+                member_id = member["id_anggota"]
+                st.write(f"Anggota: {member['nama_lengkap']} · NIM {member['nim']}")
+            selected_books = st.multiselect(
+                "Pilih buku", list(book_options),
+                format_func=lambda key: f"{key} — {book_options[key]['judul_buku']} (stok {book_options[key]['stok_tersedia']}; nilai {rp(book_options[key]['harga_pengganti'])})",
+                key=f"pinjam_buku_{suffix}",
+            )
+            request_note = st.text_area("Tujuan / catatan pengajuan", key=f"pinjam_catatan_{suffix}")
+            submit = st.form_submit_button("Ajukan Peminjaman", type="primary")
+        if submit:
+            try:
+                request_id = db.submit_loan_request(actor_id, member_id, selected_books, request_note)
+            except (ValueError, db.PermissionDenied) as exc:
+                st.error(str(exc))
+            else:
+                status_text = "menunggu keputusan Kepala Perpustakaan" if len(selected_books) > db.MAKS_PINJAM else "menunggu diproses staf"
+                flash(f"Pengajuan REQ-{request_id:04d} berhasil dibuat dan {status_text}.")
+                st.session_state["_peminjaman_form_version"] = version + 1
+                st.rerun()
+
+    requests = db.list_loan_requests(actor_id)
+    st.subheader("Permohonan Saya" if role == "student" else "Riwayat Permohonan")
+    if requests:
+        tampil_tabel(pd.DataFrame([
+            {"ID": f"REQ-{r['id_request']:04d}", "Anggota": r["nama_lengkap"],
+             "Buku": r["buku"], "Status": r["status"],
+             "Khusus": "Ya" if r["is_special"] else "Tidak", "Catatan": r["request_note"]}
+            for r in requests
+        ]))
+    else:
+        st.info("Belum ada permohonan.")
+
+    if role == "staff":
+        pending = [r for r in requests if r["status"] in ("pending_staff", "approved")]
+        st.subheader("Proses Permohonan")
+        if pending:
+            request_map = {r["id_request"]: r for r in pending}
+            request_id = st.selectbox(
+                "Pilih permohonan siap diproses", list(request_map),
+                format_func=lambda key: f"REQ-{key:04d} — {request_map[key]['nama_lengkap']} — {request_map[key]['buku']} — {request_map[key]['status']}",
+                key="proses_request_pilih",
+            )
+            c1, c2 = st.columns(2)
+            tanggal_pinjam = c1.date_input(
+                "Tanggal pinjam", value=date.today(), max_value=date.today(),
+                format="DD/MM/YYYY", key="proses_request_tanggal",
+            )
+            kondisi = c2.selectbox(
+                "Kondisi awal buku", ["Baik", "Rusak Ringan", "Rusak Berat"],
+                key="proses_request_kondisi",
+            )
+            if st.button("Proses Permohonan", type="primary", key="proses_request_button"):
+                try:
+                    loan_ids = db.process_loan_request(actor_id, request_id, tanggal_pinjam, kondisi)
+                except (ValueError, db.PermissionDenied) as exc:
+                    st.error(str(exc))
+                else:
+                    flash(f"Permohonan berhasil diproses menjadi {len(loan_ids)} transaksi.")
+                    st.rerun()
+        else:
+            st.info("Tidak ada permohonan yang menunggu pemrosesan staf.")
+
+    loans = db.list_peminjaman_aktif(actor_id)
+    st.subheader("Pinjaman Aktif Saya" if role == "student" else "Peminjaman Aktif")
+    tampil_tabel(df_peminjaman(loans), height=300)
+
+
+def halaman_pengembalian(actor_id: int) -> None:
+    db.require_permission(actor_id, "return_loan")
+    page_header("🔄", "Pengembalian Buku", "Proses pengembalian, catat kondisi akhir buku, dan hitung denda secara otomatis.")
+    show_flash()
+    aktif = db.list_peminjaman_aktif(actor_id)
+    if not aktif:
+        st.success("Tidak ada buku yang perlu dikembalikan saat ini.", icon="🎉")
+        return
+    opsi = {int(row["id_peminjaman"]): row for row in aktif}
+
+    def label(loan_id: int) -> str:
+        row = opsi[loan_id]
+        return f"TRX-{loan_id:04d} — {row['nama_lengkap']} ({row['nim']}) — {row['judul_buku']} — jatuh tempo {tgl_short(row['tanggal_wajib_kembali'])}"
+
+    loan_id = st.selectbox("Pilih transaksi peminjaman", list(opsi), format_func=label, key="ret_pilih")
+    loan = opsi[loan_id]
+    pinjam = date.fromisoformat(loan["tanggal_pinjam"])
+    wajib = date.fromisoformat(loan["tanggal_wajib_kembali"])
+    st.info(f"{loan['nama_lengkap']} · {loan['judul_buku']} · wajib kembali {tgl_short(loan['tanggal_wajib_kembali'])} · nilai pengganti {rp(loan['harga_pengganti'])}")
+    c1, c2 = st.columns(2)
+    tanggal_kembali = c1.date_input("Tanggal realisasi kembali", value=date.today(), min_value=pinjam, max_value=date.today(), format="DD/MM/YYYY", key=f"ret_tanggal_{loan_id}")
+    kondisi = c2.selectbox("Kondisi buku setelah dipinjam", db.KONDISI_BUKU, key=f"ret_kondisi_{loan_id}")
+    replacement = False
+    if kondisi == "Hilang":
+        replacement = st.checkbox("Edisi setara diterima dan disetujui petugas", key=f"ret_pengganti_{loan_id}")
+    preview = db.preview_return_fine(actor_id, loan_id, tanggal_kembali, kondisi, replacement)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Hari terlambat", preview["hari_terlambat"])
+    m2.metric("Denda keterlambatan", rp(preview["denda_keterlambatan"]))
+    m3.metric("Total denda", rp(preview["total"]))
+    if kondisi == "Hilang" and replacement:
+        st.success("Buku pengganti setara diterima; biaya kehilangan tidak dikenakan dan stok tetap utuh.")
+    elif kondisi == "Hilang":
+        st.warning(f"Biaya penggantian 100%: {rp(preview['harga_pengganti'])}.")
+    note = st.text_area("Catatan petugas (opsional)", key=f"ret_catatan_{loan_id}")
+    if st.button("Proses Pengembalian", type="primary", key=f"btn_ret_{loan_id}"):
+        try:
+            result = db.return_loan(actor_id, loan_id, tanggal_kembali, kondisi, note, replacement)
+        except (ValueError, db.PermissionDenied) as exc:
+            st.error(str(exc))
+        else:
+            flash(f"Pengembalian TRX-{loan_id:04d} berhasil. Total denda {rp(result['total'])}.")
+            st.rerun()
+
+
+def halaman_persetujuan(actor_id: int) -> None:
+    db.require_permission(actor_id, "approve_special_request")
+    page_header("✅", "Persetujuan Peminjaman Khusus", "Tinjau permohonan yang melebihi batas normal dua buku.")
+    requests = [r for r in db.list_loan_requests(actor_id) if r["status"] == "pending_head"]
+    if not requests:
+        st.success("Tidak ada permohonan khusus yang menunggu keputusan.")
+        return
+    options = {r["id_request"]: r for r in requests}
+    request_id = st.selectbox("Permohonan", list(options), format_func=lambda key: f"REQ-{key:04d} — {options[key]['nama_lengkap']} — {options[key]['buku']}")
+    request = options[request_id]
+    st.write(f"Catatan pemohon: {request['request_note'] or '—'}")
+    decision_note = st.text_area("Catatan keputusan")
+    c1, c2 = st.columns(2)
+    if c1.button("Setujui", type="primary", key="approve_request"):
+        db.decide_special_request(actor_id, request_id, True, decision_note)
+        flash(f"REQ-{request_id:04d} disetujui; staf dapat memproses peminjaman.")
+        st.rerun()
+    if c2.button("Tolak", key="reject_request"):
+        db.decide_special_request(actor_id, request_id, False, decision_note)
+        flash(f"REQ-{request_id:04d} ditolak.")
+        st.rerun()
+
+
+def halaman_audit(actor_id: int) -> None:
+    db.require_permission(actor_id, "view_audit")
+    page_header("🧾", "Audit Trail", "Riwayat login, perubahan data, persetujuan, serta percobaan akses yang ditolak.")
+    tampil_tabel(pd.DataFrame(db.list_audit(actor_id)))
+
+
+def halaman_pengguna(actor_id: int) -> None:
+    db.require_permission(actor_id, "manage_users")
+    page_header("👤", "Kelola Akun Mahasiswa", "Staf Admin dapat membuat atau menonaktifkan akun mahasiswa.")
+    members = [member for member in db.list_anggota(actor_id, hanya_aktif=True)
+               if not any(user["member_id"] == member["id_anggota"] for user in db.list_users(actor_id))]
+    with st.form("form_akun_mahasiswa"):
+        username = st.text_input("Username mahasiswa")
+        password = st.text_input("Sandi awal (minimal 10 karakter)", type="password")
+        member_id = st.selectbox("Tautkan anggota", [m["id_anggota"] for m in members],
+                                 format_func=lambda key: next(f"{m['id_anggota']} — {m['nama_lengkap']}" for m in members if m["id_anggota"] == key)) if members else None
+        submit = st.form_submit_button("Buat Akun", disabled=not members)
+    if submit and member_id:
+        try:
+            db.create_student_user(actor_id, username, password, member_id)
+        except (ValueError, db.PermissionDenied) as exc:
+            st.error(str(exc))
+        else:
+            flash("Akun mahasiswa berhasil dibuat.")
+            st.rerun()
+    tampil_tabel(pd.DataFrame(db.list_users(actor_id)))
+
+
+def halaman_ganti_sandi(actor_id: int) -> None:
+    db.require_permission(actor_id, "change_password")
+    page_header("🔒", "Ganti Sandi Staf", "Fitur ini hanya tersedia untuk Staf Admin Perpus.")
+    with st.form("form_ganti_sandi"):
+        new_password = st.text_input("Sandi baru (minimal 10 karakter)", type="password")
+        confirm = st.text_input("Ulangi sandi baru", type="password")
+        submit = st.form_submit_button("Ganti Sandi", type="primary")
+    if submit:
+        if new_password != confirm:
+            st.error("Konfirmasi sandi tidak cocok.")
+        else:
+            try:
+                db.change_password(actor_id, actor_id, new_password)
+            except (ValueError, db.PermissionDenied) as exc:
+                st.error(str(exc))
+            else:
+                st.success("Sandi akun staf berhasil diganti.")
+
+
+def halaman_laporan(actor_id: int, role: str) -> None:
+    db.require_permission(actor_id, "view_own_reports" if role == "student" else "view_reports")
+    page_header("📊", "Laporan Saya" if role == "student" else "Laporan Perpustakaan", "Riwayat transaksi dan denda sesuai hak akses akun.")
+    semua = db.list_library_report(actor_id)
+    ringkas = ringkasan_denda(semua)
+    c1, c2 = st.columns(2)
+    c1.metric("Transaksi", len(semua))
+    c2.metric("Denda tercatat", rp(ringkas["terkumpul"]))
+    status = st.selectbox("Filter status", ["Semua", "Dipinjam", "Terlambat", "Kembali", "Hilang"], key="lap_status")
+    cari = st.text_input("Cari transaksi", key="lap_cari") if role != "student" else ""
+    rows = db.list_library_report(actor_id, status, cari)
+    tampil_tabel(df_peminjaman(rows))
+    if rows and role == "staff":
+        export = pd.DataFrame(rows)
+        st.download_button("Unduh laporan CSV", export.to_csv(index=False).encode("utf-8-sig"),
+                           file_name=f"laporan_perpustakaan_{date.today():%Y%m%d}.csv",
+                           mime="text/csv")
 
 
 # ---------------------------------------------------------------------------
 # Sidebar & navigasi
 # ---------------------------------------------------------------------------
+if db.user_count() == 0:
+    halaman_penyiapan_akun()
+    st.stop()
+
+current_user = db.validate_session(st.session_state.get("user_id", 0))
+if current_user is None:
+    st.session_state.pop("user_id", None)
+    halaman_login()
+    st.stop()
+
+actor_id = current_user["id_user"]
+role = current_user["role"]
+role_navigation = {
+    "student": ["Ringkasan", "Koleksi Buku", "Pengajuan & Pinjaman Saya", "Laporan Saya", "Tentang Sistem"],
+    "staff": ["Ringkasan", "Koleksi Buku", "Anggota", "Peminjaman", "Pengembalian",
+              "Laporan & Denda", "Audit Trail", "Kelola Akun", "Ganti Sandi", "Tentang Sistem"],
+    "head": ["Ringkasan", "Koleksi Buku", "Persetujuan Khusus", "Laporan Perpustakaan",
+             "Audit Trail", "Tentang Sistem"],
+}
+
 with st.sidebar:
     st.markdown(
         """
@@ -1164,7 +1487,11 @@ with st.sidebar:
         """,
         unsafe_allow_html=True,
     )
-    nav = st.radio("Navigasi", NAV_ITEMS, key="nav", label_visibility="collapsed")
+    st.caption(f"{current_user['username']} · {db.ROLE_LABELS[role]}")
+    nav = st.radio("Navigasi", role_navigation[role], key=f"nav_{role}", label_visibility="collapsed")
+    if st.button("Keluar", key="logout"):
+        st.session_state.pop("user_id", None)
+        st.rerun()
 
     st.markdown("---")
     st.markdown('<div class="side-label">Aturan Perpustakaan</div>', unsafe_allow_html=True)
@@ -1205,17 +1532,27 @@ with st.sidebar:
     )
 
 if nav == "Ringkasan":
-    halaman_ringkasan()
+    halaman_ringkasan(actor_id, role)
 elif nav == "Koleksi Buku":
-    halaman_buku()
+    halaman_buku(actor_id, role)
 elif nav == "Anggota":
-    halaman_anggota()
+    halaman_anggota(actor_id)
 elif nav == "Peminjaman":
-    halaman_peminjaman()
+    halaman_peminjaman(actor_id, role)
+elif nav == "Pengajuan & Pinjaman Saya":
+    halaman_peminjaman(actor_id, role)
 elif nav == "Pengembalian":
-    halaman_pengembalian()
-elif nav == "Laporan & Denda":
-    halaman_laporan()
+    halaman_pengembalian(actor_id)
+elif nav in ("Laporan & Denda", "Laporan Perpustakaan", "Laporan Saya"):
+    halaman_laporan(actor_id, role)
+elif nav == "Persetujuan Khusus":
+    halaman_persetujuan(actor_id)
+elif nav == "Audit Trail":
+    halaman_audit(actor_id)
+elif nav == "Kelola Akun":
+    halaman_pengguna(actor_id)
+elif nav == "Ganti Sandi":
+    halaman_ganti_sandi(actor_id)
 else:
     halaman_tentang()
 
