@@ -28,3 +28,12 @@ def app_context(tmp_path, monkeypatch):
         for spec in account_specs
     }
     return {"path": db_path, "users": users, "accounts": account_specs}
+
+
+@pytest.fixture
+def empty_database(tmp_path, monkeypatch):
+    db_path = tmp_path / "empty-bootstrap.sqlite"
+    monkeypatch.setattr(db, "DB_PATH", db_path)
+    monkeypatch.setenv("PERPUSTAKAAN_DB", str(db_path))
+    db.init_db()
+    return db_path

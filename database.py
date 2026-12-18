@@ -314,37 +314,100 @@ def _audit(conn: sqlite3.Connection, action: str, outcome: str,
     )
 
 
+def _record_bootstrap_failure(details: str) -> None:
+    try:
+        with closing(get_conn()) as conn:
+            _audit(conn, "bootstrap_accounts", "denied", details=details)
+            conn.commit()
+    except sqlite3.Error:
+        pass
+
+
+def _bootstrap_integrity_message(error: sqlite3.IntegrityError) -> tuple[str, str]:
+    message = str(error).casefold()
+    if "users.username" in message:
+        return "Username sudah terdaftar. Gunakan username lain.", "duplicate_username"
+    if "users.member_id" in message:
+        return "ID anggota sudah memiliki akun. Periksa kembali ID anggota.", "duplicate_member_id"
+    if "foreign key" in message:
+        return "ID anggota tidak ditemukan. Pilih ID anggota yang valid.", "invalid_member_reference"
+    return "Akun tidak dapat dibuat karena data duplikat atau tidak valid.", "constraint_violation"
+
+
 def bootstrap_user_accounts(provided_token: str, configured_token: str,
                             accounts: list[dict]) -> None:
     if len(configured_token) < 16 or not hmac.compare_digest(provided_token, configured_token):
-        with closing(get_conn()) as conn:
-            _audit(conn, "bootstrap_accounts", "denied", details="invalid_setup_token")
-            conn.commit()
+        _record_bootstrap_failure("invalid_setup_token")
         raise PermissionDenied("Token penyiapan akun tidak valid.")
-    roles = {account.get("role") for account in accounts}
-    if roles != ROLES:
-        raise ValueError("Penyiapan awal harus membuat akun mahasiswa, staf, dan kepala.")
-    usernames: set[str] = set()
-    prepared = []
-    for account in accounts:
-        username = str(account.get("username", "")).strip()
-        password = str(account.get("password", ""))
-        role = account["role"]
-        if len(username) < 3 or username.casefold() in usernames:
-            raise ValueError("Username minimal 3 karakter dan harus unik.")
-        usernames.add(username.casefold())
-        member_id = account.get("member_id")
-        if role == "student" and not member_id:
-            raise ValueError("Akun mahasiswa harus ditautkan ke data anggota.")
-        if role != "student" and member_id:
-            raise ValueError("Hanya akun mahasiswa yang ditautkan ke data anggota.")
-        prepared.append((username, hash_password(password), role, member_id))
 
-    with closing(get_conn()) as conn, conn:
+    try:
+        if not isinstance(accounts, list) or len(accounts) != len(ROLES):
+            raise ValueError("Penyiapan awal harus membuat tepat tiga akun, satu untuk setiap peran.")
+
+        usernames: set[str] = set()
+        member_ids: set[str] = set()
+        prepared = []
+        for account in accounts:
+            if not isinstance(account, dict):
+                raise ValueError("Data akun tidak valid. Periksa kembali semua field.")
+            username = str(account.get("username") or "").strip()
+            password = str(account.get("password") or "")
+            role = account.get("role")
+            member_id = str(account.get("member_id") or "").strip() or None
+
+            if not username:
+                raise ValueError("Username wajib diisi untuk setiap akun.")
+            if len(username) < 3:
+                raise ValueError("Username harus terdiri dari minimal 3 karakter.")
+            username_key = username.casefold()
+            if username_key in usernames:
+                raise ValueError("Username duplikat di dalam formulir. Gunakan username berbeda.")
+            usernames.add(username_key)
+
+            if member_id:
+                member_key = member_id.casefold()
+                if member_key in member_ids:
+                    raise ValueError("ID anggota duplikat di dalam formulir. Gunakan ID anggota berbeda.")
+                member_ids.add(member_key)
+
+            if role not in ROLES:
+                raise ValueError("Peran akun tidak valid.")
+            if role == "student" and not member_id:
+                raise ValueError("ID anggota wajib diisi untuk akun mahasiswa.")
+            if role != "student" and member_id:
+                raise ValueError("Hanya akun mahasiswa yang ditautkan ke ID anggota.")
+
+            prepared.append((username, hash_password(password), role, member_id))
+
+        if {account[2] for account in prepared} != ROLES:
+            raise ValueError("Buat tepat satu akun untuk setiap peran: mahasiswa, staf, dan kepala.")
+    except ValueError as exc:
+        _record_bootstrap_failure("invalid_input")
+        raise
+
+    conn = get_conn()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+
+        for username, _, _, member_id in prepared:
+            if conn.execute(
+                "SELECT 1 FROM users WHERE username = ? COLLATE NOCASE", (username,)
+            ).fetchone():
+                raise ValueError("Username sudah terdaftar. Gunakan username lain.")
+            if member_id and conn.execute(
+                "SELECT 1 FROM users WHERE member_id = ? COLLATE NOCASE", (member_id,)
+            ).fetchone():
+                raise ValueError("ID anggota sudah memiliki akun. Periksa kembali ID anggota.")
+
+        for username, _, role, member_id in prepared:
+            if role == "student" and not conn.execute(
+                "SELECT 1 FROM anggota WHERE id_anggota = ? AND status_aktif = 1", (member_id,)
+            ).fetchone():
+                raise ValueError("ID anggota tidak ditemukan atau tidak aktif.")
+
         if conn.execute("SELECT 1 FROM users LIMIT 1").fetchone():
-            _audit(conn, "bootstrap_accounts", "denied", details="accounts_already_exist")
-            conn.commit()
             raise PermissionDenied("Akun awal sudah dibuat.")
+
         for username, password_hash, role, member_id in prepared:
             conn.execute(
                 """INSERT INTO users (username, password_hash, role, member_id, created_at)
@@ -352,6 +415,24 @@ def bootstrap_user_accounts(provided_token: str, configured_token: str,
                 (username, password_hash, role, member_id, datetime.now(timezone.utc).isoformat()),
             )
         _audit(conn, "bootstrap_accounts", "allowed", details="three_roles_created")
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        friendly_message, audit_detail = _bootstrap_integrity_message(exc)
+        _record_bootstrap_failure(audit_detail)
+        raise ValueError(friendly_message) from None
+    except (PermissionDenied, ValueError) as exc:
+        conn.rollback()
+        _record_bootstrap_failure(
+            "accounts_already_exist" if isinstance(exc, PermissionDenied) else "duplicate_or_invalid_input"
+        )
+        raise
+    except Exception:
+        conn.rollback()
+        _record_bootstrap_failure("unexpected_database_error")
+        raise
+    finally:
+        conn.close()
 
 
 def authenticate_user(username: str, password: str) -> dict | None:

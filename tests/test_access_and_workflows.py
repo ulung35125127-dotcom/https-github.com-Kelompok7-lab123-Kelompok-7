@@ -253,3 +253,86 @@ def test_first_run_setup_requires_token_and_creates_three_roles(tmp_path, monkey
         ("initial-staff", "Initial-Staff!2026"),
         ("initial-head", "Initial-Head!2026"),
     )} == {"student", "staff", "head"}
+
+
+def test_bootstrap_rejects_duplicate_usernames_in_batch_and_allows_retry(empty_database):
+    accounts = [
+        {"username": "retry-member", "password": "Retry-Member!2026", "role": "student", "member_id": "A007"},
+        {"username": "retry-staff", "password": "Retry-Staff!2026", "role": "staff"},
+        {"username": "retry-head", "password": "Retry-Head!2026", "role": "head"},
+    ]
+    accounts[1]["username"] = accounts[0]["username"].upper()
+    with pytest.raises(ValueError, match="Username duplikat"):
+        db.bootstrap_user_accounts("setup-token-for-tests-2026", "setup-token-for-tests-2026", accounts)
+    assert db.user_count() == 0
+    accounts[1]["username"] = "retry-staff"
+    db.bootstrap_user_accounts("setup-token-for-tests-2026", "setup-token-for-tests-2026", accounts)
+    assert db.user_count() == 3
+
+
+def test_bootstrap_rejects_duplicate_member_ids_in_batch(empty_database):
+    accounts = [
+        {"username": "retry-member", "password": "Retry-Member!2026", "role": "student", "member_id": "A007"},
+        {"username": "retry-staff", "password": "Retry-Staff!2026", "role": "staff"},
+        {"username": "retry-head", "password": "Retry-Head!2026", "role": "head"},
+    ]
+    accounts[1]["member_id"] = accounts[0]["member_id"]
+    with pytest.raises(ValueError, match="ID anggota duplikat"):
+        db.bootstrap_user_accounts("setup-token-for-tests-2026", "setup-token-for-tests-2026", accounts)
+    assert db.user_count() == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [("username", "Username sudah terdaftar"), ("member_id", "ID anggota sudah memiliki akun")],
+)
+def test_bootstrap_rejects_values_already_in_users(app_context, field, expected):
+    duplicate = [dict(account) for account in app_context["accounts"]]
+    duplicate[0]["username"] = "member-test" if field == "username" else "new-member"
+    duplicate[0]["member_id"] = "A007"
+    with pytest.raises(ValueError, match=expected):
+        db.bootstrap_user_accounts(
+            "setup-token-for-tests-2026", "setup-token-for-tests-2026", duplicate
+        )
+    assert db.user_count() == 3
+
+
+def test_bootstrap_rolls_back_constraint_failure_and_can_be_retried(tmp_path, monkeypatch):
+    database_path = tmp_path / "bootstrap-rollback.sqlite"
+    monkeypatch.setattr(db, "DB_PATH", database_path)
+    db.init_db()
+    accounts = [
+        {"username": "retry-member", "password": "Retry-Member!2026",
+         "role": "student", "member_id": "A007"},
+        {"username": "retry-staff", "password": "Retry-Staff!2026", "role": "staff"},
+        {"username": "retry-head", "password": "Retry-Head!2026", "role": "head"},
+    ]
+    with db.get_conn() as conn:
+        conn.execute(
+            """CREATE TRIGGER reject_head_insert BEFORE INSERT ON users
+               WHEN NEW.role = 'head' BEGIN SELECT RAISE(ABORT, 'forced test failure'); END"""
+        )
+    with pytest.raises(ValueError, match="Akun tidak dapat dibuat"):
+        db.bootstrap_user_accounts("setup-token-for-tests-2026", "setup-token-for-tests-2026", accounts)
+    assert db.user_count() == 0
+    with db.get_conn() as conn:
+        conn.execute("DROP TRIGGER reject_head_insert")
+    db.bootstrap_user_accounts("setup-token-for-tests-2026", "setup-token-for-tests-2026", accounts)
+    assert db.user_count() == 3
+
+
+def test_setup_ui_shows_friendly_duplicate_message_without_traceback(empty_database, monkeypatch):
+    monkeypatch.setenv("PERPUSTAKAAN_BOOTSTRAP_TOKEN", "setup-token-for-tests-2026")
+    at = AppTest.from_file(Path(__file__).resolve().parents[1] / "app.py", default_timeout=20).run()
+    at.text_input(key="setup_token").set_value("setup-token-for-tests-2026")
+    at.text_input(key="setup_student_username").set_value("duplicate-user")
+    at.text_input(key="setup_student_password").set_value("Student-Password!2026")
+    at.text_input(key="setup_member_id").set_value("A007")
+    at.text_input(key="setup_staff_username").set_value("duplicate-user")
+    at.text_input(key="setup_staff_password").set_value("Staff-Password!2026")
+    at.text_input(key="setup_head_username").set_value("head-user")
+    at.text_input(key="setup_head_password").set_value("Head-Password!2026")
+    next(button for button in at.button if button.label == "Buat Akun").click().run()
+    assert not at.exception, [str(exc.value) for exc in at.exception]
+    assert any("Username duplikat" in error.value for error in at.error)
+    assert db.user_count() == 0

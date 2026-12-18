@@ -259,6 +259,8 @@ def halaman_penyiapan_akun() -> None:
         ]
         try:
             db.bootstrap_user_accounts(token, setup_token, accounts)
+        except db.sqlite3.IntegrityError:
+            st.error("Username atau ID anggota sudah terdaftar, atau data akun tidak valid. Periksa kembali isian Anda.")
         except (ValueError, db.PermissionDenied) as exc:
             st.error(str(exc))
         else:
