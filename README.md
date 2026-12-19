@@ -138,4 +138,4 @@ Catatan: pada Streamlit Community Cloud, file `perpustakaan.db` bersifat sementa
 2. Jauzaa Lubnaa (15)
 3. Marahita Aldila S (18)
 4. Ranum Darwari (23)
-5. Ulung Galih (28)
+5. Ulung Galih (27)
